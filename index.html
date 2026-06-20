@@ -1,0 +1,923 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Super Mario 3D — Multi-Stage</title>
+<style>
+* { margin: 0; padding: 0; box-sizing: border-box; }
+body { overflow: hidden; background: #000; font-family: 'Arial Black', Arial, sans-serif; }
+canvas { display: block; }
+#hud {
+position: fixed; top: 0; left: 0; right: 0;
+display: flex; justify-content: space-between; padding: 16px 24px;
+color: #fff; font-size: 20px; text-shadow: 2px 2px 0 #000;
+pointer-events: none; z-index: 10;
+}
+#hud > div { display: flex; flex-direction: column; align-items: center; }
+#hud .label { font-size: 12px; color: #ccc; text-transform: uppercase; letter-spacing: 1px; }
+#hud .value { font-size: 28px; font-weight: bold; }
+#message {
+position: fixed; top: 50%; left: 50%; transform: translate(-50%, -50%);
+color: #fff; font-size: 42px; text-shadow: 3px 3px 0 #000;
+text-align: center; pointer-events: none; z-index: 20;
+display: none; white-space: pre-line;
+}
+#stageBanner {
+position: fixed; top: 35%; left: 50%; transform: translate(-50%, -50%);
+color: #fff; font-size: 56px; text-shadow: 4px 4px 0 #000;
+text-align: center; pointer-events: none; z-index: 25;
+display: none; opacity: 1; transition: opacity 0.5s;
+}
+#controls {
+position: fixed; bottom: 16px; left: 50%; transform: translateX(-50%);
+color: rgba(255,255,255,0.5); font-size: 13px; text-align: center;
+pointer-events: none; z-index: 10;
+}
+</style>
+</head>
+<body>
+<div id="hud">
+  <div><span class="label">Mario</span><span class="value" id="lives">03</span></div>
+  <div><span class="label">Coins</span><span class="value" id="coins">00</span></div>
+  <div><span class="label">Score</span><span class="value" id="score">000000</span></div>
+  <div><span class="label">World</span><span class="value" id="world">1-1</span></div>
+</div>
+<div id="message"></div>
+<div id="stageBanner"></div>
+<div id="controls">WASD / Arrow Keys = Move &nbsp;|&nbsp; Space = Jump &nbsp;|&nbsp; R = Restart</div>
+
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js"
+  }
+}
+</script>
+
+<script type="module">
+import * as THREE from 'three';
+
+// ─── Constants ───────────────────────────────────────────────
+const GRAVITY       = -28;
+const JUMP_FORCE    = 12;
+const MOVE_SPEED    = 8;
+const AIR_CONTROL   = 0.6;
+const TILE          = 1.0;
+
+// ─── State ───────────────────────────────────────────────────
+let coins = 0, score = 0, lives = 3;
+let gameOver = false;
+let currentStageIdx = 0;
+const keys = {};
+const entities = [];
+const particles = [];
+const coinMeshes = [];
+
+// Level-scoped objects we clear between stages
+let levelColliders = [];
+let levelDecorations = [];
+let levelFlagPole = null;
+let levelFlag = null;
+let levelCastle = null;
+
+// ─── Three.js Setup ─────────────────────────────────────────
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.1;
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+
+const camera = new THREE.PerspectiveCamera(60, window.innerWidth / window.innerHeight, 0.1, 200);
+camera.position.set(-5, 8, 14);
+
+// ─── Lighting ────────────────────────────────────────────────
+const ambient = new THREE.AmbientLight(0xffffff, 0.6);
+scene.add(ambient);
+
+const sun = new THREE.DirectionalLight(0xfff4e0, 1.2);
+sun.position.set(20, 30, 10);
+sun.castShadow = true;
+sun.shadow.mapSize.set(2048, 2048);
+sun.shadow.camera.left = -60;
+sun.shadow.camera.right = 60;
+sun.shadow.camera.top = 30;
+sun.shadow.camera.bottom = -10;
+sun.shadow.camera.far = 80;
+scene.add(sun);
+
+const hemi = new THREE.HemisphereLight(0x87ceeb, 0x556b2f, 0.4);
+scene.add(hemi);
+
+// ─── Shared Materials ────────────────────────────────────────
+const sharedMat = {
+  coin:     new THREE.MeshStandardMaterial({ color: 0xffd700, roughness: 0.2, metalness: 0.8 }),
+  mario:    new THREE.MeshStandardMaterial({ color: 0xff0000, roughness: 0.6 }),
+  marioSkin:new THREE.MeshStandardMaterial({ color: 0xffcc99, roughness: 0.7 }),
+  marioPants: new THREE.MeshStandardMaterial({ color: 0x0000cc, roughness: 0.6 }),
+  marioShoes: new THREE.MeshStandardMaterial({ color: 0x6b3300, roughness: 0.7 }),
+  goomba:   new THREE.MeshStandardMaterial({ color: 0x8b4513, roughness: 0.8 }),
+  goombaFeet: new THREE.MeshStandardMaterial({ color: 0x000000, roughness: 0.8 }),
+  flagPole: new THREE.MeshStandardMaterial({ color: 0x888888, roughness: 0.3, metalness: 0.5 }),
+  cloud:    new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 1.0, transparent: true, opacity: 0.9 }),
+};
+
+// ─── Helpers ─────────────────────────────────────────────────
+function box(w, h, d, material, x, y, z) {
+  const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), material);
+  m.position.set(x, y, z);
+  m.castShadow = true;
+  m.receiveShadow = true;
+  return m;
+}
+
+function cylinder(rt, rb, h, seg, material, x, y, z) {
+  const m = new THREE.Mesh(new THREE.CylinderGeometry(rt, rb, h, seg), material);
+  m.position.set(x, y, z);
+  m.castShadow = true;
+  m.receiveShadow = true;
+  return m;
+}
+
+function sphere(r, ws, hs, material, x, y, z) {
+  const m = new THREE.Mesh(new THREE.SphereGeometry(r, ws, hs), material);
+  m.position.set(x, y, z);
+  m.castShadow = true;
+  return m;
+}
+
+// ─── Stage Definitions ───────────────────────────────────────
+// Each stage: { name, skyColor, fogColor, fogNear, fogFar, groundMat, grassMat,
+//   brickMat, questionMat, pipeMat, pipeDarkMat, flagMat, castleMat, castleDarkMat,
+//   bushMat, groundPattern, gaps, blockSets, pipePositions, coinPositions,
+//   goombaPositions, stairStart, stairCount, flagX, castleX, decorations }
+
+function makeMat(color, roughness, metalness) {
+  return new THREE.MeshStandardMaterial({ color, roughness: roughness ?? 0.8, metalness: metalness ?? 0 });
+}
+
+const stages = [
+  // ── Stage 1-1: Overworld (classic green) ──────────────────
+  {
+    name: '1-1',
+    theme: 'Overworld',
+    skyColor: 0x6b8cff,
+    fogColor: 0x6b8cff,
+    fogNear: 40, fogFar: 90,
+    groundMat: makeMat(0xc84c0c, 0.9),
+    grassMat: makeMat(0x00a800, 0.8),
+    brickMat: makeMat(0xb85c38, 0.85),
+    questionMat: makeMat(0xffb800, 0.4, 0.3),
+    pipeMat: makeMat(0x00a800, 0.5),
+    pipeDarkMat: makeMat(0x008000, 0.5),
+    flagMat: makeMat(0x00a800, 0.6),
+    castleMat: makeMat(0x888888, 0.7),
+    castleDarkMat: makeMat(0x555555, 0.7),
+    bushMat: makeMat(0x00a800, 0.8),
+    width: 80,
+    gaps: [[25, 27], [45, 48]],
+    blockSets: [
+      { x: 8,  y: 4, blocks: [2, 3, 2, 3, 2] },
+      { x: 18, y: 4, blocks: [2, 2, 3, 2, 2, 2, 3, 2] },
+      { x: 30, y: 4, blocks: [2, 2, 2, 2] },
+      { x: 30, y: 8, blocks: [3, 2, 3] },
+      { x: 40, y: 4, blocks: [2, 3, 2] },
+      { x: 52, y: 4, blocks: [2, 2, 3, 2] },
+      { x: 55, y: 8, blocks: [2, 2, 2, 2, 2] },
+      { x: 60, y: 4, blocks: [3, 2, 3] },
+    ],
+    pipes: [12, 22, 38, 50],
+    coins: [
+      [9, 5.5], [11, 5.5], [19, 5.5], [20, 5.5],
+      [31, 5.5], [32, 5.5], [33, 5.5],
+      [41, 5.5], [42, 5.5],
+      [53, 5.5], [54, 5.5],
+      [61, 5.5], [62, 5.5],
+      [13, 3.5], [23, 3.5], [39, 3.5], [51, 3.5],
+    ],
+    goombas: [10, 16, 24, 33, 43, 53, 58, 65],
+    stairStart: 68, stairCount: 8,
+    flagX: 76, castleX: 82,
+    decoClouds: 15, decoBushes: 10,
+  },
+
+  // ── Stage 1-2: Underground ────────────────────────────────
+  {
+    name: '1-2',
+    theme: 'Underground',
+    skyColor: 0x1a0a2e,
+    fogColor: 0x1a0a2e,
+    fogNear: 25, fogFar: 60,
+    groundMat: makeMat(0x4a3728, 0.95),
+    grassMat: makeMat(0x5a4738, 0.9),
+    brickMat: makeMat(0x6a5748, 0.9),
+    questionMat: makeMat(0xffb800, 0.4, 0.3),
+    pipeMat: makeMat(0x2a6a2a, 0.6),
+    pipeDarkMat: makeMat(0x1a4a1a, 0.6),
+    flagMat: makeMat(0xff4444, 0.6),
+    castleMat: makeMat(0x4a4a4a, 0.8),
+    castleDarkMat: makeMat(0x2a2a2a, 0.8),
+    bushMat: makeMat(0x2a5a2a, 0.8),
+    width: 70,
+    gaps: [[20, 21], [40, 42]],
+    blockSets: [
+      { x: 5,  y: 4, blocks: [3, 2, 3, 2, 3] },
+      { x: 10, y: 4, blocks: [2, 2, 2, 2] },
+      { x: 15, y: 7, blocks: [3, 2, 2, 3] },
+      { x: 25, y: 4, blocks: [2, 3, 2, 3, 2, 2] },
+      { x: 25, y: 8, blocks: [2, 2, 2] },
+      { x: 35, y: 4, blocks: [3, 3, 2, 2] },
+      { x: 45, y: 4, blocks: [2, 2, 3, 2, 2] },
+      { x: 45, y: 8, blocks: [2, 3, 2] },
+      { x: 55, y: 4, blocks: [3, 2, 3] },
+    ],
+    pipes: [8, 18, 30, 48],
+    coins: [
+      [6, 5.5], [7, 5.5], [8, 5.5],
+      [11, 5.5], [12, 5.5],
+      [16, 8.5], [17, 8.5],
+      [26, 5.5], [27, 5.5], [28, 5.5],
+      [26, 9.5], [27, 9.5],
+      [36, 5.5], [37, 5.5],
+      [46, 5.5], [47, 5.5],
+      [46, 9.5], [47, 9.5],
+      [56, 5.5], [57, 5.5],
+    ],
+    goombas: [7, 13, 17, 26, 32, 38, 46, 52, 57],
+    stairStart: 58, stairCount: 6,
+    flagX: 64, castleX: 68,
+    decoClouds: 0, decoBushes: 0,
+    // Underground: add ceiling
+    hasCeiling: true,
+    ceilingY: 12,
+  },
+
+  // ── Stage 1-3: Desert ─────────────────────────────────────
+  {
+    name: '1-3',
+    theme: 'Desert',
+    skyColor: 0xe8a040,
+    fogColor: 0xe8a040,
+    fogNear: 50, fogFar: 120,
+    groundMat: makeMat(0xd4a44a, 0.95),
+    grassMat: makeMat(0xe8c870, 0.85),
+    brickMat: makeMat(0xc4944a, 0.9),
+    questionMat: makeMat(0xffb800, 0.4, 0.3),
+    pipeMat: makeMat(0x8a5a2a, 0.6),
+    pipeDarkMat: makeMat(0x6a3a1a, 0.6),
+    flagMat: makeMat(0xff6600, 0.6),
+    castleMat: makeMat(0xc4a47a, 0.8),
+    castleDarkMat: makeMat(0x8a7a5a, 0.8),
+    bushMat: makeMat(0x6a8a3a, 0.8),
+    width: 90,
+    gaps: [[18, 20], [35, 37], [55, 58], [70, 72]],
+    blockSets: [
+      { x: 6,  y: 4, blocks: [3, 2, 2, 3] },
+      { x: 14, y: 4, blocks: [2, 3, 2] },
+      { x: 25, y: 4, blocks: [2, 2, 3, 2, 2] },
+      { x: 25, y: 8, blocks: [3, 2, 3] },
+      { x: 42, y: 4, blocks: [2, 3, 2, 3, 2] },
+      { x: 42, y: 8, blocks: [2, 2, 2] },
+      { x: 62, y: 4, blocks: [3, 2, 2, 2, 3] },
+      { x: 75, y: 4, blocks: [2, 3, 2] },
+    ],
+    pipes: [10, 30, 50, 65],
+    coins: [
+      [7, 5.5], [8, 5.5],
+      [15, 5.5], [16, 5.5],
+      [26, 5.5], [27, 5.5], [28, 5.5],
+      [26, 9.5], [27, 9.5], [28, 9.5],
+      [43, 5.5], [44, 5.5], [45, 5.5],
+      [43, 9.5], [44, 9.5],
+      [63, 5.5], [64, 5.5], [65, 5.5],
+      [76, 5.5], [77, 5.5],
+      // Arc of coins over gaps
+      [19, 6], [36, 6], [57, 6], [71, 6],
+    ],
+    goombas: [9, 15, 22, 28, 33, 44, 52, 60, 68, 76],
+    stairStart: 78, stairCount: 7,
+    flagX: 85, castleX: 88,
+    decoClouds: 8, decoBushes: 4,
+  },
+
+  // ── Stage 1-4: Snow Mountain (final) ──────────────────────
+  {
+    name: '1-4',
+    theme: 'Snow Mountain',
+    skyColor: 0xc8d8e8,
+    fogColor: 0xc8d8e8,
+    fogNear: 30, fogFar: 70,
+    groundMat: makeMat(0x8899aa, 0.9),
+    grassMat: makeMat(0xeef4ff, 0.7),
+    brickMat: makeMat(0x7788aa, 0.85),
+    questionMat: makeMat(0xffb800, 0.4, 0.3),
+    pipeMat: makeMat(0x4a7a8a, 0.5),
+    pipeDarkMat: makeMat(0x3a5a6a, 0.5),
+    flagMat: makeMat(0xff2222, 0.6),
+    castleMat: makeMat(0x99aabb, 0.7),
+    castleDarkMat: makeMat(0x667788, 0.7),
+    bushMat: makeMat(0x336633, 0.8),
+    width: 85,
+    gaps: [[15, 17], [30, 32], [50, 53]],
+    blockSets: [
+      { x: 5,  y: 4, blocks: [3, 2, 3, 2, 3] },
+      { x: 12, y: 4, blocks: [2, 2, 2] },
+      { x: 20, y: 4, blocks: [2, 3, 2, 3, 2, 2] },
+      { x: 20, y: 8, blocks: [3, 2, 3] },
+      { x: 35, y: 4, blocks: [2, 2, 3, 2] },
+      { x: 35, y: 8, blocks: [2, 3, 2] },
+      { x: 35, y: 12, blocks: [3] },
+      { x: 55, y: 4, blocks: [3, 2, 2, 3, 2] },
+      { x: 55, y: 8, blocks: [2, 2, 2, 2] },
+      { x: 65, y: 4, blocks: [2, 3, 2] },
+    ],
+    pipes: [8, 25, 45, 60],
+    coins: [
+      [6, 5.5], [7, 5.5], [8, 5.5],
+      [13, 5.5], [14, 5.5],
+      [21, 5.5], [22, 5.5], [23, 5.5],
+      [21, 9.5], [22, 9.5],
+      [36, 5.5], [37, 5.5],
+      [36, 9.5], [37, 9.5],
+      [36, 13.5],
+      [56, 5.5], [57, 5.5], [58, 5.5],
+      [56, 9.5], [57, 9.5], [58, 9.5],
+      [66, 5.5], [67, 5.5],
+      // Gap arc coins
+      [16, 6], [31, 6], [52, 6],
+    ],
+    goombas: [7, 11, 18, 22, 28, 36, 42, 48, 56, 62, 68, 72],
+    stairStart: 73, stairCount: 8,
+    flagX: 81, castleX: 84,
+    decoClouds: 10, decoBushes: 6,
+  },
+];
+
+// ─── Level Building ──────────────────────────────────────────
+function clearLevel() {
+  // Remove colliders
+  levelColliders.forEach(obj => scene.remove(obj));
+  levelColliders = [];
+
+  // Remove decorations
+  levelDecorations.forEach(obj => scene.remove(obj));
+  levelDecorations = [];
+
+  // Remove flag
+  if (levelFlagPole) { scene.remove(levelFlagPole); levelFlagPole = null; }
+  if (levelFlag)     { scene.remove(levelFlag);     levelFlag = null; }
+  if (levelCastle)   { scene.remove(levelCastle);   levelCastle = null; }
+
+  // Remove entities (goombas)
+  entities.forEach(e => scene.remove(e));
+  entities.length = 0;
+
+  // Remove coins
+  coinMeshes.forEach(c => scene.remove(c));
+  coinMeshes.length = 0;
+
+  // Remove particles
+  particles.forEach(p => scene.remove(p));
+  particles.length = 0;
+}
+
+function buildLevel(idx) {
+  clearLevel();
+
+  const S = stages[idx];
+  const W = S.width;
+
+  // Apply theme
+  scene.background = new THREE.Color(S.skyColor);
+  scene.fog = new THREE.Fog(S.fogColor, S.fogNear, S.fogFar);
+
+  // Adjust lighting per theme
+  const isDark = S.name === '1-2';
+  ambient.intensity = isDark ? 0.4 : 0.6;
+  sun.intensity = isDark ? 0.8 : 1.2;
+  sun.color.set(isDark ? 0xffaacc : 0xfff4e0);
+  hemi.intensity = isDark ? 0.2 : 0.4;
+
+  // Build grid
+  const grid = [];
+  for (let x = 0; x < W; x++) {
+    grid[x] = [];
+    for (let y = 0; y < 16; y++) grid[x][y] = 0;
+  }
+
+  // Ground
+  for (let x = 0; x < W; x++) {
+    const inGap = S.gaps.some(([a, b]) => x >= a && x <= b);
+    if (inGap) continue;
+    grid[x][0] = 1;
+    grid[x][1] = 1;
+  }
+
+  // Blocks
+  S.blockSets.forEach(set => {
+    set.blocks.forEach((b, i) => {
+      const x = set.x + i;
+      if (x < W) grid[x][set.y] = b;
+    });
+  });
+
+  // Stairs
+  for (let i = 0; i < S.stairCount; i++) {
+    for (let y = 0; y <= i; y++) {
+      if (S.stairStart + i < W) grid[S.stairStart + i][y] = 2;
+    }
+  }
+  // Descending stairs
+  const descStart = S.stairStart + S.stairCount;
+  for (let i = 0; i < S.stairCount; i++) {
+    for (let y = 0; y <= (S.stairCount - 1 - i); y++) {
+      if (descStart + i < W) grid[descStart + i][y] = 2;
+    }
+  }
+
+  // Pipes
+  S.pipes.forEach(px => {
+    if (px >= W) return;
+    const h = 2 + Math.floor(Math.random() * 2);
+    grid[px][2] = 5;
+    for (let y = 0; y < h - 1; y++) grid[px][y] = 4;
+  });
+
+  // Ceiling (underground)
+  if (S.hasCeiling) {
+    for (let x = 0; x < W; x++) {
+      grid[x][S.ceilingY] = 2;
+      grid[x][S.ceilingY + 1] = 2;
+    }
+  }
+
+  // Place tiles
+  for (let x = 0; x < W; x++) {
+    for (let y = 0; y < 16; y++) {
+      const t = grid[x][y];
+      if (t === 0) continue;
+      const cx = x * TILE, cy = y * TILE + TILE / 2;
+
+      let material;
+      if (t === 1) {
+        const isTop = (y === 0 || grid[x][y + 1] === 0);
+        material = isTop ? S.grassMat : S.groundMat;
+      } else if (t === 2) {
+        material = S.brickMat;
+      } else if (t === 3) {
+        material = S.questionMat;
+      } else if (t === 4) {
+        material = S.pipeMat;
+      } else if (t === 5) {
+        material = S.pipeDarkMat;
+      }
+
+      const m = box(TILE, TILE, TILE, material, cx, cy, 0);
+      m.userData.collider = { minX: cx - 0.5, maxX: cx + 0.5, minY: cy - 0.5, maxY: cy + 0.5 };
+      levelColliders.push(m);
+      scene.add(m);
+    }
+  }
+
+  // Coins
+  S.coins.forEach(([cx, cy]) => {
+    const coin = new THREE.Group();
+    const disc = new THREE.Mesh(new THREE.CylinderGeometry(0.3, 0.3, 0.08, 16), sharedMat.coin);
+    disc.rotation.z = Math.PI / 2;
+    coin.add(disc);
+    coin.position.set(cx * TILE, cy * TILE, 0);
+    coin.userData.baseY = cy * TILE;
+    coinMeshes.push(coin);
+    scene.add(coin);
+  });
+
+  // Decorations
+  if (S.decoClouds > 0) {
+    for (let i = 0; i < S.decoClouds; i++) {
+      const cloud = new THREE.Group();
+      for (let j = 0; j < 3; j++) {
+        cloud.add(sphere(1.2 + Math.random() * 0.8, 8, 6, sharedMat.cloud,
+          j * 1.5 - 1.5, Math.random() * 0.5, 0));
+      }
+      cloud.position.set(Math.random() * W * TILE, 12 + Math.random() * 8, -8 - Math.random() * 10);
+      levelDecorations.push(cloud);
+      scene.add(cloud);
+    }
+  }
+
+  if (S.decoBushes > 0) {
+    for (let i = 0; i < S.decoBushes; i++) {
+      const bush = new THREE.Group();
+      for (let j = 0; j < 3; j++) {
+        bush.add(sphere(0.6 + Math.random() * 0.4, 8, 6, S.bushMat,
+          j * 0.8 - 0.8, 0, 0));
+      }
+      bush.position.set(Math.random() * W * TILE, 0.5, -4 - Math.random() * 4);
+      levelDecorations.push(bush);
+      scene.add(bush);
+    }
+  }
+
+  // Flag pole
+  levelFlagPole = cylinder(0.05, 0.05, 10, 6, sharedMat.flagPole, S.flagX * TILE, 5 * TILE, 0);
+  scene.add(levelFlagPole);
+  levelFlag = box(1.5, 1, 0.1, S.flagMat, S.flagX * TILE + 0.75, 9.5 * TILE, 0);
+  levelFlag.userData.isFlag = true;
+  scene.add(levelFlag);
+
+  // Castle
+  levelCastle = new THREE.Group();
+  levelCastle.add(box(4, 5, 3, S.castleMat, S.castleX * TILE, 2.5 * TILE, 0));
+  levelCastle.add(box(1.5, 3, 3, S.castleMat, S.castleX * TILE, 5.5 * TILE, 0));
+  levelCastle.add(box(0.8, 1.5, 3, S.castleDarkMat, S.castleX * TILE, 7.5 * TILE, 0));
+  levelCastle.add(box(1.2, 2, 0.1, S.castleDarkMat, S.castleX * TILE, 1 * TILE, 1.51));
+  scene.add(levelCastle);
+
+  // Goombas
+  S.goombas.forEach(x => createGoomba(x));
+
+  // Reset Mario
+  mario.position.set(2 * TILE, 1.0, 0);
+  mario.userData.vx = 0;
+  mario.userData.vy = 0;
+
+  // Camera
+  camera.position.set(-5, 8, 14);
+}
+
+// ─── Goombas ─────────────────────────────────────────────────
+function createGoomba(x) {
+  const g = new THREE.Group();
+  g.add(new THREE.Mesh(new THREE.ConeGeometry(0.4, 0.7, 8), sharedMat.goomba).translateY(0.55));
+  g.add(box(0.3, 0.15, 0.3, sharedMat.goombaFeet, -0.2, 0.075, 0));
+  g.add(box(0.3, 0.15, 0.3, sharedMat.goombaFeet, 0.2, 0.075, 0));
+  const eyeW = new THREE.MeshStandardMaterial({ color: 0xffffff });
+  const eyeB = new THREE.MeshStandardMaterial({ color: 0x000000 });
+  g.add(sphere(0.08, 6, 4, eyeW, -0.12, 0.65, 0.35));
+  g.add(sphere(0.08, 6, 4, eyeW, 0.12, 0.65, 0.35));
+  g.add(sphere(0.04, 4, 4, eyeB, -0.12, 0.65, 0.4));
+  g.add(sphere(0.04, 4, 4, eyeB, 0.12, 0.65, 0.4));
+
+  g.position.set(x * TILE, 1.2, 0);
+  g.userData = {
+    vx: -1.5, vy: 0,
+    alive: true,
+    type: 'goomba',
+    minX: x * TILE - 4,
+    maxX: x * TILE + 4,
+  };
+  entities.push(g);
+  scene.add(g);
+  return g;
+}
+
+// ─── Mario ───────────────────────────────────────────────────
+const mario = new THREE.Group();
+mario.add(box(0.6, 0.7, 0.4, sharedMat.mario, 0, 0.75, 0));
+mario.add(sphere(0.3, 8, 6, sharedMat.marioSkin, 0, 1.35, 0));
+mario.add(box(0.65, 0.15, 0.45, sharedMat.mario, 0, 1.6, 0.05));
+mario.add(box(0.3, 0.05, 0.5, sharedMat.mario, 0.2, 1.52, 0));
+const eyeWM = new THREE.MeshStandardMaterial({ color: 0xffffff });
+const eyeBM = new THREE.MeshStandardMaterial({ color: 0x000000 });
+mario.add(sphere(0.05, 4, 4, eyeWM, -0.1, 1.4, 0.28));
+mario.add(sphere(0.05, 4, 4, eyeWM, 0.1, 1.4, 0.28));
+mario.add(sphere(0.025, 4, 4, eyeBM, -0.09, 1.4, 0.31));
+mario.add(sphere(0.025, 4, 4, eyeBM, 0.11, 1.4, 0.31));
+mario.add(box(0.25, 0.06, 0.05, new THREE.MeshStandardMaterial({ color: 0x4a2800 }), 0, 1.28, 0.3));
+mario.add(box(0.55, 0.4, 0.38, sharedMat.marioPants, 0, 0.35, 0));
+mario.add(box(0.25, 0.12, 0.35, sharedMat.marioShoes, -0.15, 0.06, 0.05));
+mario.add(box(0.25, 0.12, 0.35, sharedMat.marioShoes, 0.15, 0.06, 0.05));
+mario.add(box(0.15, 0.5, 0.15, sharedMat.mario, -0.4, 0.75, 0));
+mario.add(box(0.15, 0.5, 0.15, sharedMat.mario, 0.4, 0.75, 0));
+
+mario.position.set(2 * TILE, 1.0, 0);
+mario.userData = {
+  vx: 0, vy: 0, onGround: false,
+  width: 0.5, height: 1.7,
+  facing: 1, walkCycle: 0,
+};
+scene.add(mario);
+
+// ─── Input ───────────────────────────────────────────────────
+window.addEventListener('keydown', e => {
+  keys[e.code] = true;
+  if (e.code === 'KeyR') fullRestart();
+});
+window.addEventListener('keyup', e => { keys[e.code] = false; });
+
+// ─── Collision ───────────────────────────────────────────────
+function resolveCollisions(entity, dx, dy) {
+  const d = entity.userData;
+  const hw = d.width ? d.width / 2 : 0.3;
+  const hh = d.height ? d.height / 2 : 0.5;
+
+  entity.position.x += dx;
+  entity.position.y += dy;
+
+  const minX = entity.position.x - hw;
+  const maxX = entity.position.x + hw;
+  const minY = entity.position.y - (d.height ? d.height : 1.0);
+  const maxY = entity.position.y + hh;
+
+  d.onGround = false;
+
+  for (const col of levelColliders) {
+    const c = col.userData.collider;
+    if (!c) continue;
+    if (maxX > c.minX && minX < c.maxX && maxY > c.minY && minY < c.maxY) {
+      const overlapLeft = maxX - c.minX;
+      const overlapRight = c.maxX - minX;
+      const overlapTop = maxY - c.minY;
+      const overlapBottom = c.maxY - minY;
+
+      const minOverlap = Math.min(overlapLeft, overlapRight, overlapTop, overlapBottom);
+
+      if (minOverlap === overlapTop && dy !== 0) {
+        entity.position.y = c.minY - hh;
+        if (dy > 0) {
+          if (entity === mario) hitBlock(col);
+          d.vy = 0;
+        } else {
+          d.onGround = true;
+          d.vy = 0;
+        }
+      } else if (minOverlap === overlapBottom) {
+        entity.position.y = c.maxY + (d.height ? d.height : 1.0);
+        d.vy = 0;
+      } else if (minOverlap === overlapLeft) {
+        entity.position.x = c.minX - hw;
+        if (entity === mario) d.vx = 0;
+        else d.vx *= -1;
+      } else if (minOverlap === overlapRight) {
+        entity.position.x = c.maxX + hw;
+        if (entity === mario) d.vx = 0;
+        else d.vx *= -1;
+      }
+    }
+  }
+}
+
+function hitBlock(blockMesh) {
+  const S = stages[currentStageIdx];
+  if (blockMesh.material === S.questionMat) {
+    blockMesh.material = S.brickMat;
+    blockMesh.position.y -= 0.15;
+    setTimeout(() => { blockMesh.position.y += 0.15; }, 150);
+    spawnCoin(blockMesh.position.x, blockMesh.position.y + 1);
+    addScore(200);
+  }
+}
+
+function spawnCoin(x, y) {
+  const p = new THREE.Mesh(new THREE.SphereGeometry(0.15, 8, 6), sharedMat.coin);
+  p.position.set(x, y, 0);
+  p.userData = { vy: 8, life: 1.0 };
+  particles.push(p);
+  scene.add(p);
+}
+
+function addScore(n) {
+  score += n;
+  document.getElementById('score').textContent = String(score).padStart(6, '0');
+}
+
+// ─── Particles ───────────────────────────────────────────────
+function spawnParticles(x, y, color, count) {
+  for (let i = 0; i < count; i++) {
+    const p = box(0.15, 0.15, 0.15, new THREE.MeshStandardMaterial({ color }), x, y, 0);
+    p.userData = {
+      vx: (Math.random() - 0.5) * 6,
+      vy: Math.random() * 8 + 2,
+      life: 1.0,
+    };
+    particles.push(p);
+    scene.add(p);
+  }
+}
+
+// ─── HUD ─────────────────────────────────────────────────────
+function updateHUD() {
+  document.getElementById('coins').textContent = String(coins).padStart(2, '0');
+  document.getElementById('score').textContent = String(score).padStart(6, '0');
+  document.getElementById('lives').textContent = String(lives).padStart(2, '0');
+  document.getElementById('world').textContent = stages[currentStageIdx].name;
+}
+
+// ─── Stage Transition ────────────────────────────────────────
+function showStageBanner(text) {
+  const el = document.getElementById('stageBanner');
+  el.textContent = text;
+  el.style.display = 'block';
+  el.style.opacity = '1';
+  setTimeout(() => {
+    el.style.opacity = '0';
+    setTimeout(() => { el.style.display = 'none'; }, 500);
+  }, 2000);
+}
+
+function advanceStage() {
+  currentStageIdx++;
+  if (currentStageIdx >= stages.length) {
+    // All stages complete!
+    gameOver = true;
+    addScore(10000);
+    updateHUD();
+    showMessage('🏆 YOU WIN! 🏆\n\nFinal Score: ' + score + '\n\nPress R to play again');
+    return;
+  }
+  buildLevel(currentStageIdx);
+  updateHUD();
+  showStageBanner(stages[currentStageIdx].name + '\n' + stages[currentStageIdx].theme);
+}
+
+// ─── Restart ─────────────────────────────────────────────────
+function fullRestart() {
+  currentStageIdx = 0;
+  coins = 0;
+  score = 0;
+  lives = 3;
+  gameOver = false;
+  document.getElementById('message').style.display = 'none';
+  buildLevel(0);
+  updateHUD();
+  showStageBanner('1-1\nOverworld');
+}
+
+// ─── Mario Death ─────────────────────────────────────────────
+function marioDie() {
+  lives--;
+  updateHUD();
+  if (lives <= 0) {
+    gameOver = true;
+    showMessage('GAME OVER\n\nPress R to restart');
+  } else {
+    // Respawn at start of current level
+    mario.position.set(2 * TILE, 1.0, 0);
+    mario.userData.vx = 0;
+    mario.userData.vy = 0;
+  }
+}
+
+// ─── Game Loop ───────────────────────────────────────────────
+const clock = new THREE.Clock();
+
+function update() {
+  requestAnimationFrame(update);
+  const dt = Math.min(clock.getDelta(), 0.05);
+
+  if (gameOver) {
+    renderer.render(scene, camera);
+    return;
+  }
+
+  const md = mario.userData;
+  const time = clock.elapsedTime;
+
+  // Input
+  let moveX = 0;
+  if (keys['KeyA'] || keys['ArrowLeft'])  moveX = -1;
+  if (keys['KeyD'] || keys['ArrowRight']) moveX = 1;
+
+  if (moveX !== 0) md.facing = moveX;
+
+  const accel = md.onGround ? MOVE_SPEED : MOVE_SPEED * AIR_CONTROL;
+  md.vx = moveX * accel;
+
+  if ((keys['Space'] || keys['ArrowUp'] || keys['KeyW']) && md.onGround) {
+    md.vy = JUMP_FORCE;
+    md.onGround = false;
+  }
+
+  md.vy += GRAVITY * dt;
+  resolveCollisions(mario, md.vx * dt, md.vy * dt);
+
+  // Walk animation
+  if (md.onGround && Math.abs(md.vx) > 0.5) {
+    md.walkCycle += dt * 10;
+    mario.children.forEach((child, i) => {
+      if (i >= 9 && i <= 10) {
+        child.position.y = child.geometry.parameters.height / 2 + Math.sin(md.walkCycle + i) * 0.05;
+      }
+    });
+  }
+
+  // Mario tilt
+  mario.rotation.z = THREE.MathUtils.lerp(mario.rotation.z, -md.vx * 0.03, 0.1);
+  mario.scale.x = md.facing;
+
+  // Fall death
+  if (mario.position.y < -10) {
+    marioDie();
+  }
+
+  // ─── Coins ─────────────────────────────────────────────
+  coinMeshes.forEach(coin => {
+    if (!coin.visible) return;
+    coin.rotation.y = time * 3;
+    coin.position.y = coin.userData.baseY + Math.sin(time * 2 + coin.position.x) * 0.15;
+
+    const dist = mario.position.distanceTo(coin.position);
+    if (dist < 0.8) {
+      coins++;
+      addScore(100);
+      updateHUD();
+      spawnParticles(coin.position.x, coin.position.y, 0xffd700, 6);
+      scene.remove(coin);
+      coin.visible = false;
+    }
+  });
+
+  // ─── Goombas ───────────────────────────────────────────
+  entities.forEach(entity => {
+    if (!entity.userData.alive) return;
+    const gd = entity.userData;
+
+    gd.vy = (gd.vy || 0) + GRAVITY * dt;
+    resolveCollisions(entity, gd.vx * dt, gd.vy * dt);
+
+    // Bobbing
+    if (entity.children[0]) {
+      entity.children[0].position.y = 0.55 + Math.sin(time * 5) * 0.03;
+    }
+
+    // Mario collision
+    const dist = mario.position.distanceTo(entity.position);
+    if (dist < 0.8) {
+      if (md.vy < 0 && mario.position.y > entity.position.y + 0.3) {
+        // Stomp!
+        gd.alive = false;
+        md.vy = 6;
+        addScore(100);
+        spawnParticles(entity.position.x, entity.position.y, 0x8b4513, 8);
+        scene.remove(entity);
+      } else {
+        marioDie();
+        entity.position.y -= 10;
+      }
+    }
+  });
+
+  // ─── Flag check ────────────────────────────────────────
+  const S = stages[currentStageIdx];
+  if (mario.position.x > (S.flagX - 0.5) * TILE) {
+    addScore(5000);
+    advanceStage();
+  }
+
+  // ─── Particles ─────────────────────────────────────────
+  for (let i = particles.length - 1; i >= 0; i--) {
+    const p = particles[i];
+    p.userData.vy += GRAVITY * dt;
+    p.position.x += p.userData.vx * dt;
+    p.position.y += p.userData.vy * dt;
+    p.userData.life -= dt * 1.5;
+    p.scale.setScalar(p.userData.life);
+    if (p.userData.life <= 0) {
+      scene.remove(p);
+      particles.splice(i, 1);
+    }
+  }
+
+  // ─── Camera ────────────────────────────────────────────
+  const targetX = mario.position.x - 2;
+  const targetY = Math.max(6, mario.position.y + 4);
+  camera.position.x += (targetX - camera.position.x) * 0.08;
+  camera.position.y += (targetY - camera.position.y) * 0.06;
+  camera.position.z = 14;
+  camera.lookAt(mario.position.x + 2, mario.position.y + 1, 0);
+
+  sun.position.x = camera.position.x + 20;
+  sun.position.y = 30;
+  sun.target.position.copy(mario.position);
+  sun.target.updateMatrixWorld();
+
+  renderer.render(scene, camera);
+}
+
+function showMessage(text) {
+  const el = document.getElementById('message');
+  el.textContent = text;
+  el.style.display = 'block';
+}
+
+// ─── Resize ──────────────────────────────────────────────────
+window.addEventListener('resize', () => {
+  camera.aspect = window.innerWidth / window.innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(window.innerWidth, window.innerHeight);
+});
+
+// ─── Start ───────────────────────────────────────────────────
+buildLevel(0);
+updateHUD();
+showStageBanner('1-1\nOverworld');
+update();
+
+</script>
+</body>
+</html>
